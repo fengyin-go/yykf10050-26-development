@@ -77,3 +77,50 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 异常批次恢复（候选词表不可用场景）
+
+`app/services/recovery.py` 实现了「候选词表/规则版本不可用时，批量审核继续办理、
+评估失败可回查、按原业务范围恢复」的完整链路，状态持久化在 sqlite 的
+`app_state` KV 表，风险评估与人工复核同时投影到 `risk_result` / `review` 模块行。
+
+验收夹具固定为：新版候选词表 `VOCAB-NEW-2.0`（完整版本
+`WL-NEW-2.0.0+R-NEW-2.0.0`）缺少类别定义「违约责任」；旧版
+`VOCAB-LEGACY-1.0`（`WL-LEGACY-1.0.0+R-LEGACY-1.0.0`）完整可运行。
+固定验收批次 `BATCH-S11-REC-01` 含 4 条原文：2 条命中缺失类别（运行故障
+`VERSION_UNAVAILABLE`，原因明确到版本与缺失类别）、1 条结论明确、1 条推理跑完
+判「未知」。运行故障与模型判未知分别记账；每批只签发一枚
+「异常批次办理凭据」（`CRED-BATCH-S11-REC-01` + 令牌），凭据绑定原批次条款与
+原文哈希范围。
+
+主要入口（与通用动作接口共享同一引擎，动作参数放在 `params`，也支持平铺）：
+
+| 入口 | 说明 |
+| --- | --- |
+| `POST /api/recovery/setup` | 重置为验收环境并登记固定批次（不运行） |
+| `POST /api/recovery/state` | 词表版本、凭据、案例条款、冲突与待办快照 |
+| `POST /api/batch/{id}/actions` `{action:"运行批次"}` | 首次全量运行；已运行后仅续跑当前失败条款 |
+| `POST /api/batch/{id}/actions` `{action:"失败回查"}` | 失败条款、版本不可用原因、历次尝试与冲突账 |
+| `POST /api/batch/{id}/actions` `{action:"恢复办理", params:{credential,request_id,scope,clause_nos}}` | 凭凭据按原范围恢复；`request_id` 幂等 |
+| `POST /api/recovery/repair-rules` | 补全新版缺失类别定义（可用但不自动启用） |
+| `POST /api/recovery/enable-version` | 启用新版（修复后才可启用）；启用前后的恢复分别快照旧/新完整版本 |
+| `POST /api/recovery/cases/{batch_no}/failures` | 评估失败回查 |
+| `GET /api/recovery/pending-reviews` | 待复核/待重新判断项（按原文去重） |
+| `POST /api/recovery/reviews/{id}/confirm` | 人工确认并留存原签字；已确认条款恢复时保护跳过 |
+| `GET /api/recovery/reviews/{id}/signature` | 原签字回查（签字编号/人/时间/摘要/原文） |
+| `POST /api/recovery/requests`、`POST /api/recovery/requests/{id}/complete` | 在途重试与启用冲突的可回查账本 |
+
+批量审核工作台（前端 `/batch`）内置「异常批次恢复」面板，按 ①→⑦ 顺序演示
+整条验收链路。自动化验收：
+
+```bash
+cd backend
+.venv/bin/python -m pytest tests/test_recovery_acceptance.py -v   # 10 个领域用例
+# 起服务后跑 HTTP 端到端脚本（28 项检查）：
+.venv/bin/uvicorn app.main:app --port 8000 &
+python3 scripts/acceptance_http.py http://127.0.0.1:8000
+```
+
+关键不变量：恢复只处理原批次内的失败/待重判条款；同一原文哈希的恢复不重复
+提交复核；结果编号与既有复核状态原地保留、不回退；人工已确认项目（含原签字）
+不能被恢复领取，再次处理后仍可按签字编号回查且不再出现在待复核列表。

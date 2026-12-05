@@ -94,5 +94,15 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    # 合并嵌套 params、平铺的额外参数与 remark（作为复核意见兜底）。
+    params: dict[str, Any] = {}
+    for key, value in (payload.model_extra or {}).items():
+        if key not in ("action", "remark", "params"):
+            params[key] = value
+    params.update(payload.params or {})
+    if payload.remark and not params.get("opinion") and not params.get("复核意见"):
+        params["opinion"] = payload.remark
+    entry, message = service.run_action(
+        entry_id, payload.action.strip(), params
+    )
     return ActionResult(ok=entry is not None, message=message, entry=entry)

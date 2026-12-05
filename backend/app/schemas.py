@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Generic, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 T = TypeVar("T")
 
@@ -27,5 +27,12 @@ class EntryPayload(BaseModel):
 
 
 class ActionPayload(BaseModel):
+    # 允许验收脚本把 credential / signer / request_id 等参数平铺在请求体里，
+    # 路由层会把额外字段与 params 合并后交给领域服务。
+    model_config = ConfigDict(extra="allow")
+
     action: str
     remark: str | None = None
+    # 流程类动作的参数：异常批次凭据、恢复范围、请求幂等号、签字人等。
+    # 通用 CRUD 动作不使用该字段；各领域服务自行解释。
+    params: dict[str, Any] = Field(default_factory=dict)

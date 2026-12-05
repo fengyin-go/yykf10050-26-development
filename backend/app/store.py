@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from typing import Any
 
 from app.seed import SEED_ROWS
 
@@ -19,6 +20,13 @@ class Store:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
             )
+            # 跨模块流程（异常批次恢复等）的状态文档：按 key 存整份 JSON，
+            # 与各模块的 modules 行共用同一个 sqlite 文件，保证一次验收流程可回查、可恢复。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS app_state ("
+                "key TEXT PRIMARY KEY, payload TEXT NOT NULL, "
+                "updated_at TEXT NOT NULL DEFAULT (datetime('now')))"
+            )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
                 [
@@ -29,6 +37,29 @@ class Store:
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
+
+    def load_kv(self, key: str, default: Any = None) -> Any:
+        """读取一份流程状态文档；不存在时返回 default。"""
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT payload FROM app_state WHERE key=?", (key,)
+            ).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def save_kv(self, key: str, value: Any) -> None:
+        """整份写入流程状态文档（upsert），随事务提交持久化。"""
+        payload = json.dumps(value, ensure_ascii=False)
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "INSERT INTO app_state(key, payload, updated_at) VALUES (?, ?, datetime('now')) "
+                "ON CONFLICT(key) DO UPDATE SET payload=excluded.payload, "
+                "updated_at=datetime('now')",
+                (key, payload),
+            )
+
+    def delete_kv(self, key: str) -> None:
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM app_state WHERE key=?", (key,))
 
     @contextmanager
     def edit(self, module):
